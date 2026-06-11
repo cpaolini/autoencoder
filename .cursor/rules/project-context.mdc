@@ -1,0 +1,92 @@
+---
+description: Project context and memory for autoencoder (DPDK network anomaly detection)
+alwaysApply: true
+---
+
+# Project Context: autoencoder
+
+## What This Project Does
+
+Real-time network anomaly detection using an autoencoder trained on DPDK-extracted traffic features. The system learns a baseline of "normal" network behavior; reconstruction error (MSE loss) spikes when traffic deviates — including during Metasploit-driven attacks.
+
+Research lead: **Christopher Paolini** (SDSU). Student: **Krish Lodha**.
+
+## Tech Stack
+
+- **Python 3** — TensorFlow/Keras, scikit-learn, TensorBoard
+- **C / DPDK** — packet capture and per-second counter aggregation (`dpdk-daemon/`)
+- **Unix domain socket** — IPC between DPDK daemon and Python trainer
+- **Kubernetes** — production deployment via `k8s-dpdk-ae` (images: `klodha2790/dpdk-logger`, `klodha2790/ae-infer`)
+- **Metasploit** — attack validation (runs on `marconi.sdsu.edu`)
+
+## Key Files
+
+| File | Purpose |
+|------|---------|
+| `live_train_encoder.py` | Main real-time pipeline: receives JSON features over `/tmp/dpdk_socket`, online-trains autoencoder, logs loss to TensorBoard |
+| `live_train_encoder_8node.py` | 8-node variant (larger model, socket at `/tmp/dpdk_socket_8node`) |
+| `dpdk-daemon/main.c` | DPDK packet classifier; emits 1 Hz JSON counter lines to Python |
+| `auto_encoder_train.py` | Offline training from CSV files (`/tmp/host_traffic_*.csv`) |
+| `counter_data_extraction.py` | Pulls counter data from SDSU REST API (`cvu.sdsu.edu`) |
+| `counter_data_model_validation.py` | Validates model against counter data |
+| `test_tb.py` / `debug_tb.py` | TensorBoard smoke tests |
+| `trace_graph.py` | Model graph tracing for TensorBoard |
+| `analyze_loss_spikes.py` | Parses TensorBoard loss, finds peaks, correlates with Metasploit runs |
+| `logs/exploit_correlation.json` | Spike-to-exploit correlation report |
+| `autoencoder_model.h5` | Saved trained model |
+| `logs/live/run1/` | Live TensorBoard event logs |
+
+## Architecture Notes
+
+```
+DPDK NIC (41:00.1, vfio-pci)
+  → dpdk-daemon (classify packets, aggregate counters)
+  → Unix socket /tmp/dpdk_socket (JSON per second)
+  → live_train_encoder.py (MinMaxScaler + autoencoder, 1 epoch/step)
+  → TensorBoard scalar "loss" in logs/live/run1/
+```
+
+**8 feature keys** (must match between C and Python):
+`_not_ipv4_ipv6`, `_arp`, `_udp`, `_ipv6`, `_ipv4`, `_icmp`, `_tcp`, `_frame_bin`
+
+**Autoencoder** (default): 8 → 16 → 4 (latent) → 16 → 8, Adam lr=0.001, MSE loss.
+
+**Run locally:**
+1. `python3 live_train_encoder.py` (starts socket server, waits for DPDK)
+2. `sudo ./dpdk-daemon/build/dpdk-rxtx_callbacks -l 0-1 -n 4 -- -p 0x1` (from `dpdk-daemon/`)
+3. `tensorboard --logdir=logs/live --port=50001 --bind_all`
+
+**K8s deployment** (`k8s-dpdk-ae/k8s/dpdk-ae-deployment.yaml`): runs on `alveo.sdsu.edu`, TensorBoard on port 6006.
+
+**Infrastructure:**
+- Dev host: `aptd` (maps to `k8s-prp-sdsu-dalek01` in `/etc/hosts`)
+- Attack launcher: `marconi.sdsu.edu` (Metasploit installed, account: `lodha`)
+- Exploit target: `k8s-prp-sdsu-dalek`
+- IPs: `130.191.49.171` (enp3s0f0), `130.191.49.101` (enp65s0f0)
+
+## Current State
+
+- Last updated: 2026-06-11
+- Real-time pipeline working end-to-end: DPDK → autoencoder → TensorBoard
+- DVWA Apache on port 8080 (`vulnerables/web-dvwa` container)
+- Metasploit runs from marconi against `130.191.49.171:8080` confirmed in msfconsole session
+- **Spike-to-exploit correlation documented** (see `logs/exploit_correlation.json`):
+  - Step ~380 (loss 365.7) → `auxiliary/scanner/http/apache_normalize_path`
+  - Step ~648 (loss 76.4) → `apache_mod_cgi_bash_env_exec` (Shellshock, initial)
+  - Step ~849 (loss 219.6) → `apache_mod_cgi_bash_env_exec` (Shellshock stager/handler)
+- `apache_normalize_path_rce` attempted but failed (LHOST not set)
+- TensorBoard on port 50001; 18k+ steps logged in `logs/live/run1/`
+
+## Active Tasks
+
+- [ ] Re-run `apache_normalize_path_rce` with valid LHOST to test RCE traffic signature
+- [ ] Add timestamped exploit logging during future runs (note step when hitting `run` in msf)
+- [ ] Follow up with Professor Paolini on post-graduation continuation
+
+## Related Repos (same researcher)
+
+| Repo | Notes |
+|------|-------|
+| `~/autoencoder_8node` | 8-node scaled variant |
+| `~/k8s-dpdk-ae` | K8s manifests + containerized deployment |
+| `~/dpdk` | Full DPDK source tree |
