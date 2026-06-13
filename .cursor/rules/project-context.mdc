@@ -7,86 +7,79 @@ alwaysApply: true
 
 ## What This Project Does
 
-Real-time network anomaly detection using an autoencoder trained on DPDK-extracted traffic features. The system learns a baseline of "normal" network behavior; reconstruction error (MSE loss) spikes when traffic deviates — including during Metasploit-driven attacks.
+Real-time network anomaly detection: DPDK traffic features → autoencoder → TensorBoard reconstruction error. Spikes during Metasploit attacks from marconi against dalek (`130.191.49.171`).
 
 Research lead: **Christopher Paolini** (SDSU). Student: **Krish Lodha**.
 
+## Host (same machine, multiple names)
+
+| Name | Role |
+|------|------|
+| **kvcache** | Current `hostname` (bash prompt: `lodha@kvcache`) |
+| **dalek01** | DNS: `k8s-prp-sdsu-dalek01.sdsu.edu` |
+| **aptd** | Legacy name in docs / older test reports |
+| **130.191.49.171** | Primary IP — Metasploit target, TensorBoard, DVWA |
+
+SSH: `ssh lodha@130.191.49.171` → lands on kvcache/dalek.
+
 ## Tech Stack
 
-- **Python 3** — TensorFlow/Keras, scikit-learn, TensorBoard
-- **C / DPDK** — packet capture and per-second counter aggregation (`dpdk-daemon/`)
-- **Unix domain socket** — IPC between DPDK daemon and Python trainer
-- **Kubernetes** — production deployment via `k8s-dpdk-ae` (images: `klodha2790/dpdk-logger`, `klodha2790/ae-infer`)
-- **Metasploit** — attack validation (runs on `marconi.sdsu.edu`)
+Python/TensorFlow, DPDK (`dpdk-daemon/`), Unix socket `/tmp/dpdk_socket`, Metasploit on `marconi.sdsu.edu`, DVWA on `:8080`.
 
 ## Key Files
 
 | File | Purpose |
 |------|---------|
-| `live_train_encoder.py` | Main real-time pipeline: receives JSON features over `/tmp/dpdk_socket`, online-trains autoencoder, logs loss to TensorBoard |
-| `live_train_encoder_8node.py` | 8-node variant (larger model, socket at `/tmp/dpdk_socket_8node`) |
-| `dpdk-daemon/main.c` | DPDK packet classifier; emits 1 Hz JSON counter lines to Python |
-| `auto_encoder_train.py` | Offline training from CSV files (`/tmp/host_traffic_*.csv`) |
-| `counter_data_extraction.py` | Pulls counter data from SDSU REST API (`cvu.sdsu.edu`) |
-| `counter_data_model_validation.py` | Validates model against counter data |
-| `test_tb.py` / `debug_tb.py` | TensorBoard smoke tests |
-| `trace_graph.py` | Model graph tracing for TensorBoard |
-| `analyze_loss_spikes.py` | Parses TensorBoard loss, finds peaks, correlates with Metasploit runs |
-| `logs/exploit_correlation.json` | Spike-to-exploit correlation report |
-| `autoencoder_model.h5` | Saved trained model |
-| `logs/live/run1/` | Live TensorBoard event logs |
+| `live_train_encoder.py` | Real-time trainer; logs to TensorBoard + `logs/loss_timeseries.csv` |
+| `analyze_loss_spikes.py` | Parse TB loss, correlate Apache spikes |
+| `tests/run_exploit_test.sh` | Automated Metasploit suites + validation |
+| `tests/exploits.json` | `apache` (4) + `multiprotocol` (6) module definitions |
+| `logs/exploit_test_runs/` | Per-run `report.json` with PASS/FAIL |
+| `.cursor/skills/autoencoder-startup/` | Pipeline start/status scripts |
+| `tests/docker/start-lab-services.sh` | Docker FTP (:21) + Samba (:445) for multiprotocol tests |
 
-## Architecture Notes
+## Run pipeline
 
-```
-DPDK NIC (41:00.1, vfio-pci)
-  → dpdk-daemon (classify packets, aggregate counters)
-  → Unix socket /tmp/dpdk_socket (JSON per second)
-  → live_train_encoder.py (MinMaxScaler + autoencoder, 1 epoch/step)
-  → TensorBoard scalar "loss" in logs/live/run1/
+```bash
+bash .cursor/skills/autoencoder-startup/scripts/start-pipeline.sh
+# Terminal 2: sudo DPDK (see startup skill)
 ```
 
-**8 feature keys** (must match between C and Python):
-`_not_ipv4_ipv6`, `_arp`, `_udp`, `_ipv6`, `_ipv4`, `_icmp`, `_tcp`, `_frame_bin`
+TensorBoard: `http://130.191.49.171:50001`
 
-**Autoencoder** (default): 8 → 16 → 4 (latent) → 16 → 8, Adam lr=0.001, MSE loss.
+## Detection results (confirmed)
 
-**Run locally:**
-1. `python3 live_train_encoder.py` (starts socket server, waits for DPDK)
-2. `sudo ./dpdk-daemon/build/dpdk-rxtx_callbacks -l 0-1 -n 4 -- -p 0x1` (from `dpdk-daemon/`)
-3. `tensorboard --logdir=logs/live --port=50001 --bind_all`
+**Apache HTTP:** steps ~380 (loss 366, normalize-path scanner), ~648 (76, Shellshock), ~849 (220, Shellshock stager).
 
-**K8s deployment** (`k8s-dpdk-ae/k8s/dpdk-ae-deployment.yaml`): runs on `alveo.sdsu.edu`, TensorBoard on port 6006.
+**Multiprotocol** (run `20260611T211403Z`): **3/3 PASS** — SSH 1636, FTP 1585, ICMP 901 (inference-only trainer). Earlier: SunRPC 220, SMB 33.
 
-**Infrastructure:**
-- Dev host: `aptd` (maps to `k8s-prp-sdsu-dalek01` in `/etc/hosts`)
-- Attack launcher: `marconi.sdsu.edu` (Metasploit installed, account: `lodha`)
-- Exploit target: `k8s-prp-sdsu-dalek`
-- IPs: `130.191.49.171` (enp3s0f0), `130.191.49.101` (enp65s0f0)
+## Exploit tests
+
+```bash
+./tests/run_exploit_test.sh --suite multiprotocol   # ~20 min, don't interrupt
+cat logs/exploit_test_runs/*/report.json
+```
+
+Env: `AE_INFERENCE_ONLY=1` on trainer; `AE_FRESH_TRAINER=0` (use `--fresh-trainer` only if you want script to kill trainer/DPDK). SSH key required for marconi.
 
 ## Current State
 
-- Last updated: 2026-06-11
-- Real-time pipeline working end-to-end: DPDK → autoencoder → TensorBoard
-- DVWA Apache on port 8080 (`vulnerables/web-dvwa` container)
-- Metasploit runs from marconi against `130.191.49.171:8080` confirmed in msfconsole session
-- **Spike-to-exploit correlation documented** (see `logs/exploit_correlation.json`):
-  - Step ~380 (loss 365.7) → `auxiliary/scanner/http/apache_normalize_path`
-  - Step ~648 (loss 76.4) → `apache_mod_cgi_bash_env_exec` (Shellshock, initial)
-  - Step ~849 (loss 219.6) → `apache_mod_cgi_bash_env_exec` (Shellshock stager/handler)
-- `apache_normalize_path_rce` attempted but failed (LHOST not set)
-- TensorBoard on port 50001; 18k+ steps logged in `logs/live/run1/`
+- Last updated: 2026-06-12
+- Pipeline started: trainer + TensorBoard + DVWA up; DPDK still needs manual `sudo` start; FTP/SMB listening on :21/:445 (native, not Docker)
+- Draft CNS* 2025 A0 portrait poster in Figma; authors fixed (Krish first); Netscope architecture diagram added
+- Netscope prototxt: `docs/autoencoder_netscope.prototxt` (8→16→4→16→8 autoencoder)
+- Pipeline working on **kvcache** (dalek, `130.191.49.171`) with inference-only trainer for tests
+- Multiprotocol detection confirmed: SSH/FTP/ICMP 3/3 PASS (`20260611T211403Z`); SunRPC/SMB from earlier runs
+- Lab services: Docker `vuln-ftp`, `vuln-smb`, `vuln-apache` (DVWA)
+- TensorBoard: `~/.local/bin/tensorboard` on `:50001` (not `localhost` from remote browser)
 
 ## Active Tasks
 
-- [ ] Re-run `apache_normalize_path_rce` with valid LHOST to test RCE traffic signature
-- [ ] Add timestamped exploit logging during future runs (note step when hitting `run` in msf)
-- [ ] Follow up with Professor Paolini on post-graduation continuation
+- [ ] CNS* 2025 poster (Figma): https://www.figma.com/design/irECfFeCI8dc2sumBibCaA — add TensorBoard screenshot, align with Jiya's template when shared
+- [ ] Optional: finish SunRPC/SMB/portscan in one full 6/6 multiprotocol run
+- [ ] Professor Paolini follow-up (attach TB screenshots + report `20260611T211403Z`)
+- [ ] Cron time-of-day runs + compare `report.json` across times
 
-## Related Repos (same researcher)
+## Related Repos
 
-| Repo | Notes |
-|------|-------|
-| `~/autoencoder_8node` | 8-node scaled variant |
-| `~/k8s-dpdk-ae` | K8s manifests + containerized deployment |
-| `~/dpdk` | Full DPDK source tree |
+`~/autoencoder_8node`, `~/k8s-dpdk-ae`, `~/dpdk`
